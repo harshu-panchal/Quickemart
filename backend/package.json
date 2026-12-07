@@ -5,8 +5,8 @@
   "main": "index.js",
   "type": "module",
   "scripts": {
-    "dev": "node init && nodemon index.js",
-    "start": "node init && node index.js",
+    "dev": "nodemon index.js",
+    "start": "node index.js",
     "worker": "node worker.js",
     "scheduler": "node scheduler.js",
     "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js",
@@ -42,6 +42,7 @@
     "@googlemaps/google-maps-services-js": "^3.4.2",
     "@mapbox/polyline": "^1.2.1",
     "@phonepe-pg/pg-sdk-node": "^2.0.5",
+    "all": "^0.0.0",
     "axios": "^1.13.5",
     "bcrypt": "^6.0.0",
     "bull": "^4.16.5",
