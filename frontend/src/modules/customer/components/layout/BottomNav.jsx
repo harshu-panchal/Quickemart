@@ -14,59 +14,60 @@ const BottomNav = () => {
     const location = useLocation();
 
     return (
-        <div className="fixed bottom-0 left-0 right-0 z-[500] bg-white border-t border-gray-100 flex items-center justify-around h-[70px] md:hidden shadow-[0_-8px_30px_rgba(0,0,0,0.06)] px-4 pb-[env(safe-area-inset-bottom)]">
-            {navItems.map((item) => {
-                const isActive = location.pathname === item.path ||
-                    (item.path !== '/' && location.pathname.startsWith(item.path));
+        // Outer wrapper owns the safe-area padding so it adds to the height
+        // instead of squeezing the 64px content row (which pushed icons up).
+        <nav className="fixed bottom-0 left-0 right-0 z-[500] bg-white border-t border-gray-100 md:hidden shadow-[0_-8px_30px_rgba(0,0,0,0.06)] pb-[env(safe-area-inset-bottom)]">
+            <div className="flex items-stretch justify-around h-16 px-2">
+                {navItems.map((item) => {
+                    const isActive = location.pathname === item.path ||
+                        (item.path !== '/' && location.pathname.startsWith(item.path));
 
-                return (
-                    <Link
-                        key={item.path}
-                        to={item.path}
-                        className="flex-1 flex flex-col items-center justify-center h-full relative group transition-all"
-                    >
-                        {isActive && (
-                            <div className="absolute inset-y-2 inset-x-3 bg-primary/5 rounded-2xl -z-10 transition-opacity duration-300" />
-                        )}
+                    return (
+                        <Link
+                            key={item.path}
+                            to={item.path}
+                            className="flex-1 flex items-center justify-center relative"
+                        >
+                            {/* Top accent line, sits flush inside the nav's top edge */}
+                            <span
+                                className={cn(
+                                    "absolute top-0 left-1/2 -translate-x-1/2 h-[3px] rounded-b-full bg-primary transition-all duration-300",
+                                    isActive ? "w-10 opacity-100" : "w-0 opacity-0"
+                                )}
+                            />
 
-                        <div className="flex flex-col items-center justify-center relative">
+                            {/* Pill wraps icon + label so both stay centered together */}
                             <div
                                 className={cn(
-                                    "transition-transform duration-300",
-                                    isActive ? "-translate-y-0.5 scale-110" : "translate-y-0 scale-100"
+                                    "flex flex-col items-center justify-center gap-1 px-4 py-1.5 rounded-2xl transition-colors duration-300",
+                                    isActive
+                                        ? "bg-gradient-to-b from-primary/15 to-primary/5"
+                                        : "bg-transparent"
                                 )}
                             >
                                 <item.icon
-                                    size={24}
+                                    size={22}
                                     strokeWidth={isActive ? 2.5 : 2}
                                     className={cn(
-                                        "transition-colors duration-300",
+                                        "shrink-0 transition-colors duration-300",
                                         isActive ? "text-primary" : "text-gray-400"
                                     )}
                                 />
+                                <span
+                                    className={cn(
+                                        "text-[10px] leading-none font-bold tracking-tight transition-colors duration-300",
+                                        isActive ? "text-primary" : "text-gray-400"
+                                    )}
+                                >
+                                    {item.label}
+                                </span>
                             </div>
-
-                            <span
-                                className={cn(
-                                    "text-[10px] font-bold tracking-tight mt-1 transition-all duration-300",
-                                    isActive ? "text-primary" : "text-gray-400"
-                                )}
-                                style={{ transform: isActive ? "translateY(1px)" : "translateY(0)" }}
-                            >
-                                {item.label}
-                            </span>
-                        </div>
-
-                        {/* Top Accent Line for Active State */}
-                        {isActive && (
-                            <div className="absolute -top-[1px] w-8 h-[3px] bg-primary rounded-full transition-opacity duration-300" />
-                        )}
-                    </Link>
-                );
-            })}
-        </div>
+                        </Link>
+                    );
+                })}
+            </div>
+        </nav>
     );
 };
 
 export default BottomNav;
-
