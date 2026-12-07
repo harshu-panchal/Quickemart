@@ -9,8 +9,12 @@ import { useSettings } from '@core/context/SettingsContext';
 import { cn } from '@/lib/utils';
 import { useLocation as useAppLocation } from '../context/LocationContext';
 import { getJSON, setJSON, STORAGE_KEYS } from '@core/utils/storage';
-import Lottie from 'lottie-react';
-import { SearchPageSkeleton } from '../components/skeletons';
+import LazyLottie from '@shared/components/LazyLottie';
+import InfiniteScrollSentinel from '@shared/components/InfiniteScrollSentinel';
+import { SearchPageSkeleton, ProductCardSkeleton } from '../components/skeletons';
+import { usePagedProducts, extractProductPage, formatListProduct } from '../hooks/usePagedProducts';
+
+const SEARCH_PAGE_SIZE = 48;
 import SortByModal from '../components/search/SortByModal';
 import QuickFilterBar from '../components/search/QuickFilterBar';
 import FilterDrawer from '../components/search/FilterDrawer';
@@ -28,8 +32,6 @@ const SearchPage = () => {
 
     const [query, setQuery] = useState(initialQuery);
     const [results, setResults] = useState([]);
-    const [allProducts, setAllProducts] = useState([]);
-    const [isLoading, setIsLoading] = useState(false);
     const [isListening, setIsListening] = useState(false);
     const [voiceTranscript, setVoiceTranscript] = useState('');
     const [debouncedQuery, setDebouncedQuery] = useState(initialQuery);
@@ -155,55 +157,56 @@ const SearchPage = () => {
         setVoiceTranscript('');
     };
 
-    // Fetch products
+    const lat = currentLocation?.latitude;
+    const lng = currentLocation?.longitude;
+    const hasValidLocation = Number.isFinite(lat) && Number.isFinite(lng);
+
+    // Idle screen: seller listings only (masterLimit: 0) for "Lowest Price
+    // Ever". This used to download the whole catalog (~5 MB) before the page
+    // could be used; searching now asks the server instead (below).
+    const lowestPriceKey = hasValidLocation ? `${lat},${lng}` : null;
+    const [lowestPriceList, setLowestPriceList] = useState({ key: null, items: [] });
     useEffect(() => {
-        const fetchProducts = async () => {
-            const hasValidLocation =
-                Number.isFinite(currentLocation?.latitude) &&
-                Number.isFinite(currentLocation?.longitude);
-            if (!hasValidLocation) {
-                setAllProducts([]);
-                setIsLoading(false);
-                return;
-            }
-            setIsLoading(true);
-            try {
-                const response = await customerApi.getProducts({
-                    limit: 100,
-                    lat: currentLocation.latitude,
-                    lng: currentLocation.longitude,
-                });
-                if (response.data.success) {
-                    const rawResult = response.data.result;
-                    const dbProds = Array.isArray(response.data.results)
-                        ? response.data.results
-                        : Array.isArray(rawResult?.items)
-                        ? rawResult.items
-                        : Array.isArray(rawResult)
-                        ? rawResult
-                        : [];
-                    const formattedProds = dbProds.map(p => ({
-                        ...p,
-                        id: p._id,
-                        image:
-                          p.mainImage ||
-                          p.image ||
-                          "https://images.unsplash.com/photo-1550989460-0adf9ea622e2?auto=format&fit=crop&q=80&w=400&h=400",
-                        price: p.salePrice || p.price,
-                        originalPrice: p.price,
-                        weight: p.weight || '1 unit',
-                        deliveryTime: '10-30 mins'
-                    }));
-                    setAllProducts(formattedProds);
-                }
-            } catch (error) {
+        if (!lowestPriceKey) return undefined;
+        let cancelled = false;
+        customerApi
+            .getProducts({ limit: 40, masterLimit: 0, lat, lng })
+            .then((response) => extractProductPage(response).items.map(formatListProduct))
+            .catch((error) => {
                 console.error('Error fetching products:', error);
-            } finally {
-                setIsLoading(false);
-            }
+                return [];
+            })
+            .then((items) => {
+                if (!cancelled) setLowestPriceList({ key: lowestPriceKey, items });
+            });
+        return () => {
+            cancelled = true;
         };
-        fetchProducts();
-    }, [currentLocation?.latitude, currentLocation?.longitude]);
+    }, [lowestPriceKey, lat, lng]);
+    const allProducts = useMemo(
+        () => (lowestPriceKey ? lowestPriceList.items : []),
+        [lowestPriceKey, lowestPriceList.items],
+    );
+    const isLoading = Boolean(lowestPriceKey) && lowestPriceList.key !== lowestPriceKey;
+
+    // Search results come from the server, a page at a time. broadSearch
+    // matches name, brand and tags (like the old in-browser search did).
+    const searchTerm = debouncedQuery.trim();
+    const searchParams = useMemo(
+        () =>
+            searchTerm && hasValidLocation
+                ? { search: searchTerm, broadSearch: true, lat, lng }
+                : null,
+        [searchTerm, hasValidLocation, lat, lng],
+    );
+    const {
+        items: searchProducts,
+        total: searchTotal,
+        isLoading: isSearching,
+        isLoadingMore: isLoadingMoreResults,
+        hasMore: hasMoreResults,
+        loadMore: loadMoreResults,
+    } = usePagedProducts(searchParams, { pageSize: SEARCH_PAGE_SIZE });
 
     // Save search term to history
     const saveSearch = (term) => {
@@ -228,37 +231,10 @@ const SearchPage = () => {
         }
     };
 
-    // Multi-field search matching helper (Name, Brand, Category, Tags)
-    const matchesProductQuery = (p, rawQuery) => {
-        if (!rawQuery || !rawQuery.trim()) return true;
-        const q = rawQuery.trim().toLowerCase();
-
-        // 1. Name
-        if (p.name && p.name.toLowerCase().includes(q)) return true;
-
-        // 2. Brand
-        if (p.brand && p.brand.toLowerCase().includes(q)) return true;
-
-        // 3. Category
-        if (p.categoryId?.name && p.categoryId.name.toLowerCase().includes(q)) return true;
-
-        // 4. Tags
-        const tagsList = Array.isArray(p.tags) ? p.tags : (typeof p.tags === 'string' ? [p.tags] : []);
-        const searchTagsList = Array.isArray(p.searchTags) ? p.searchTags : (typeof p.searchTags === 'string' ? [p.searchTags] : []);
-        const allTags = [...tagsList, ...searchTagsList];
-        if (allTags.some(t => typeof t === 'string' && t.toLowerCase().includes(q))) return true;
-
-        return false;
-    };
-
     // Extract available brands for the current search query (sorted by product count)
     const availableBrands = useMemo(() => {
-        const matchingProducts = debouncedQuery.trim()
-            ? allProducts.filter(p => matchesProductQuery(p, debouncedQuery))
-            : allProducts;
-
         const countsMap = new Map();
-        matchingProducts.forEach(p => {
+        searchProducts.forEach(p => {
             const b = p.brand && String(p.brand).trim();
             if (b) {
                 countsMap.set(b, (countsMap.get(b) || 0) + 1);
@@ -268,24 +244,24 @@ const SearchPage = () => {
         return Array.from(countsMap.entries())
             .map(([name, count]) => ({ name, count }))
             .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
-    }, [allProducts, debouncedQuery]);
+    }, [searchProducts]);
 
     // Extract available categories from current product set
     const availableCategories = useMemo(() => {
         const map = new Map();
-        allProducts.forEach(p => {
+        searchProducts.forEach(p => {
             if (p.categoryId?._id && p.categoryId?.name) {
                 map.set(p.categoryId._id, p.categoryId.name);
             }
         });
         return Array.from(map.entries()).map(([id, name]) => ({ id, name }));
-    }, [allProducts]);
+    }, [searchProducts]);
 
-    // Real-time filtering & sorting logic pipeline
+    // Real-time filtering & sorting logic pipeline (over the pages loaded so far)
     const processedResults = useMemo(() => {
-        if (!debouncedQuery.trim()) return [];
+        if (!searchTerm) return [];
 
-        let list = allProducts.filter(p => matchesProductQuery(p, debouncedQuery));
+        let list = [...searchProducts];
 
         // Filter: Brands
         if (activeFilters.brands && activeFilters.brands.length > 0) {
@@ -349,22 +325,21 @@ const SearchPage = () => {
         }
 
         return list;
-    }, [debouncedQuery, allProducts, activeFilters, sortBy]);
+    }, [searchTerm, searchProducts, activeFilters, sortBy]);
 
     useEffect(() => {
         setResults(processedResults);
     }, [processedResults]);
 
-    // Trigger backend search activity logging when user searches
-    useEffect(() => {
-        if (debouncedQuery && debouncedQuery.trim().length >= 1) {
-            customerApi.getProducts({
-                search: debouncedQuery.trim(),
-                lat: currentLocation?.latitude,
-                lng: currentLocation?.longitude,
-            }).catch((err) => console.error("Search activity log error:", err));
-        }
-    }, [debouncedQuery, currentLocation?.latitude, currentLocation?.longitude]);
+    const hasActiveFilters = Boolean(
+        activeFilters.minRating ||
+        activeFilters.onlyOffers ||
+        activeFilters.onlyInStock ||
+        activeFilters.brands?.length ||
+        activeFilters.categories?.length
+    );
+    // The search request itself records the search activity on the server,
+    // so there is no separate logging request any more.
 
     // Dynamically load no-service Lottie when results are empty
     useEffect(() => {
@@ -449,7 +424,7 @@ const SearchPage = () => {
                 </div>
 
                 {/* Sticky Quick Filter Bar */}
-                {query && !isLoading && (
+                {query && !isSearching && (
                     <QuickFilterBar
                         selectedSort={sortBy}
                         onOpenSortModal={() => setIsSortModalOpen(true)}
@@ -472,30 +447,36 @@ const SearchPage = () => {
 
                 <div className="p-5 space-y-10 pb-24">
                 {/* Search Results List */}
-                {isLoading || (query && query !== debouncedQuery) ? (
+                {query.trim() && (query.trim() !== searchTerm || isSearching) ? (
                     <SearchPageSkeleton />
-                ) : query ? (
+                ) : query.trim() ? (
                     <section>
                         <div className="flex justify-between items-center mb-6">
                             <h2 className="text-xl font-black text-slate-800 tracking-tight">
                                 Search Results
                             </h2>
-                            <span className="text-xs font-bold text-slate-400 uppercase tracking-widest">{results.length} found</span>
+                            <span className="text-xs font-bold text-slate-400 uppercase tracking-widest">
+                                {hasActiveFilters ? results.length : searchTotal} found
+                            </span>
                         </div>
 
                         {results.length > 0 ? (
                             <div className="grid grid-cols-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-x-2 md:gap-x-4 gap-y-4 md:gap-y-10">
-                                {results.map((product) => (
+                                {results.map((product, index) => (
                                     <div key={product.id} onClick={() => saveSearch(query)} className="flex justify-center">
-                                        <ProductCard product={product} compact={isMobile} />
+                                        <ProductCard product={product} compact={isMobile} priority={index < 6} />
                                     </div>
                                 ))}
+                                {isLoadingMoreResults &&
+                                    Array.from({ length: 6 }).map((_, i) => (
+                                        <ProductCardSkeleton key={`more-${i}`} compact={isMobile} />
+                                    ))}
                             </div>
                         ) : (
                             <div className="py-16 flex flex-col items-center text-center">
                                 <div className="w-48 h-48 md:w-64 md:h-64 mb-6">
                                     {noServiceData ? (
-                                        <Lottie animationData={noServiceData} loop={true} />
+                                        <LazyLottie animationData={noServiceData} loop={true} />
                                     ) : (
                                         <div className="w-48 h-48 md:w-64 md:h-64" />
                                     )}
@@ -504,6 +485,11 @@ const SearchPage = () => {
                                 <p className="text-slate-500 font-medium max-w-xs">We couldn't find anything for "{query}". Try different keywords!</p>
                             </div>
                         )}
+                        <InfiniteScrollSentinel
+                            onVisible={loadMoreResults}
+                            disabled={!hasMoreResults || isLoadingMoreResults}
+                            watchKey={searchProducts.length}
+                        />
                     </section>
                 ) : (
                     <>
