@@ -13,3 +13,16 @@ branch_structure.json
 temp_auto_push.bat
 temp_interactive_push.bat
 config.bat
+
+# Local debug / scratch scripts and build output (not part of the app)
+backend/check_*.js
+backend/debug-*.js
+backend/scratch_*.js
+backend/test-*.js
+backend/out.txt
+build_result.txt
+frontend/esbuild_out.js
+frontend/lint.json
+frontend/replaceDates.cjs
+catalog_import_template*.xlsx
+dist/
