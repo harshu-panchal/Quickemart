@@ -175,6 +175,22 @@ function logStartupInfo() {
  * @param {number} maxRetries - Maximum retry attempts (default: 5)
  * @returns {Promise<void>}
  */
+/**
+ * Uploaded files are written to this machine's disk (public/uploads), but the
+ * database records are shared. A development machine pointed at a remote
+ * (e.g. the live) database therefore stores image records whose files exist
+ * only on that machine, and those images 404 everywhere else. Make that loud.
+ */
+function warnIfLocalUploadsWithRemoteDb(mongoUri) {
+  if (String(process.env.NODE_ENV || "").toLowerCase() === "production") return;
+  if (/^mongodb:\/\/([^@/]*@)?(localhost|127\.0\.0\.1|\[::1\]|mongo|mongodb)(:\d+)?\//i.test(mongoUri)) return;
+  console.warn(
+    "[Startup] WARNING: this development server uses a remote database but saves uploaded " +
+      "images on this computer. Images uploaded here will be missing on every other server " +
+      "(404). Use a local/dev database for development, or upload images on the live site.",
+  );
+}
+
 async function connectMongoDB(maxRetries = 5) {
   const mongoUri = String(
     process.env.MONGO_URI ||
@@ -201,6 +217,7 @@ async function connectMongoDB(maxRetries = 5) {
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
       await mongoose.connect(mongoUri, options);
+      warnIfLocalUploadsWithRemoteDb(mongoUri);
       return;
     } catch (error) {
       const isLastAttempt = attempt === maxRetries;
