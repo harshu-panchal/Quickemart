@@ -1,15 +1,21 @@
 import React, { useMemo } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
-import { motion, AnimatePresence } from "framer-motion";
 import ProductCard from "../shared/ProductCard";
 import { ProductGridSkeleton } from "../skeletons";
 import { usePrefetchedProductFrame } from "../../hooks/usePrefetchedProductFrame";
-import { shuffleArray } from "../../../../shared/utils/arrayUtils";
+import { stableSessionShuffle } from "../../../../shared/utils/arrayUtils";
+
+// First row(s) visible without scrolling on most phones: load these images
+// immediately at high priority instead of lazily.
+const PRIORITY_IMAGE_COUNT = 6;
+
+const getProductKey = (product, idx) => String(product?._id || product?.id || idx);
 
 const LowestPriceSection = ({ products = [], isLoading = false, onSeeAll }) => {
-  // Randomize product ordering on each page load/refresh or when products update
+  // Random order on each page load/refresh, but stable for the same products,
+  // so swapping cached data for fresh data doesn't reshuffle the grid.
   const shuffledProducts = useMemo(() => {
-    return shuffleArray(products);
+    return stableSessionShuffle(products, getProductKey);
   }, [products]);
 
   const {
@@ -52,20 +58,17 @@ const LowestPriceSection = ({ products = [], isLoading = false, onSeeAll }) => {
             <ProductGridSkeleton count={12} compact={true} className="pb-2 md:pb-4" />
           ) : visibleProducts.length > 0 ? (
             <div className="relative z-10 grid grid-cols-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2 sm:gap-3 md:gap-6 pb-2 md:pb-4">
+              {/* All cards render at once (no per-card staggered entrance), each
+                  with a shimmer placeholder until its image arrives. */}
               {visibleProducts.map((product, idx) => (
-                <motion.div
-                  key={product.id || product._id || idx}
-                  initial={{ opacity: 0, scale: 0.96 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  transition={{ duration: 0.22, delay: (idx % 12) * 0.015 }}
-                  className="smooth-transform"
-                >
+                <div key={product.id || product._id || idx} className="smooth-transform">
                   <ProductCard
                     product={product}
                     className="bg-white shadow-[0_8px_20px_-8px_rgba(0,0,0,0.1)] md:shadow-[0_15px_30px_rgba(0,0,0,0.05)] border-brand-50/50 md:border-slate-100 transition-all"
                     compact={true}
+                    priority={idx < PRIORITY_IMAGE_COUNT}
                   />
-                </motion.div>
+                </div>
               ))}
             </div>
           ) : (

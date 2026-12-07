@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from "react";
+import React, { useState, useEffect, useMemo, useRef, Suspense, lazy } from "react";
 import { useNavigate } from "react-router-dom";
 import { useInViewAnimation } from "@/core/hooks/useInViewAnimation";
 import { Sparkles, Heart, Snowflake, ChevronLeft, ChevronRight } from "lucide-react";
@@ -23,13 +23,13 @@ import MainLocationHeader from "../components/shared/MainLocationHeader";
 import { useProductDetail } from "../context/ProductDetailContext";
 import { cn } from "@/lib/utils";
 import CardBanner from "@/assets/CardBanner.jpg";
-import SectionRenderer from "../components/experience/SectionRenderer";
+import DeferredSection from "@shared/components/DeferredSection";
 import ExperienceBannerCarousel from "../components/experience/ExperienceBannerCarousel";
 import { useLocation } from "../context/LocationContext";
 import { useSettings } from "@core/context/SettingsContext";
-import Lottie from "lottie-react";
+import Lottie from "@shared/components/LazyLottie";
 import { applyCloudinaryTransform } from "@/core/utils/imageUtils";
-import { getJSON, remove as removeStorage, STORAGE_KEYS } from "@core/utils/storage";
+import { getJSON, setJSON, remove as removeStorage, STORAGE_KEYS } from "@core/utils/storage";
 
 import {
   MARQUEE_MESSAGES,
@@ -39,7 +39,20 @@ import PromoMarquee from "../components/home/PromoMarquee";
 import QuickCategorySlider from "../components/home/QuickCategorySlider";
 import LowestPriceSection from "../components/home/LowestPriceSection";
 import OfferSections from "../components/home/OfferSections";
-import { HomeLandingSkeleton } from "../components/skeletons";
+import { HomeLandingSkeleton, ProductGridSkeleton } from "../components/skeletons";
+
+// Bottom of the page (admin-configured experience sections): its code is
+// downloaded in the background once the page is idle, and it renders only
+// when the user scrolls near it.
+const loadSectionRenderer = () => import("../components/experience/SectionRenderer");
+const SectionRenderer = lazy(loadSectionRenderer);
+
+const BottomSectionsPlaceholder = () => (
+  <div className="space-y-4" aria-hidden="true">
+    <div className="h-5 w-44 rounded-lg ds-skeleton" />
+    <ProductGridSkeleton count={6} compact={true} />
+  </div>
+);
 
 const DEFAULT_CATEGORY_THEME = {
   gradient: "linear-gradient(to bottom, var(--primary), var(--brand-400))",
@@ -167,8 +180,122 @@ const getHomePageDataCacheKey = (location) => {
   return `home:${lat.toFixed(5)}:${lng.toFixed(5)}`;
 };
 
-const getCachedHomePageData = (location) =>
-  homePageDataCache.get(getHomePageDataCacheKey(location)) || null;
+const FALLBACK_PRODUCT_IMAGE = "https://images.unsplash.com/photo-1550989460-0adf9ea622e2?auto=format&fit=crop&q=80&w=400&h=400";
+
+// Persisted home feed: lets the home screen paint instantly on app open with
+// the last data seen for this location, then refresh from the API.
+const HOME_FEED_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const HOME_FEED_MAX_CHARS = 1500000; // stay well inside localStorage quota
+
+// The home screen is a preview: ask the API for at most this many
+// out-of-stock master-catalog placeholders instead of the whole catalog.
+// Category and search screens are unchanged and still list every item.
+const HOME_MASTER_PREVIEW_LIMIT = 12;
+
+const mapProductForHome = (p) => ({
+  ...p,
+  id: p._id,
+  image: p.mainImage || p.image || FALLBACK_PRODUCT_IMAGE,
+  price: p.salePrice || p.price,
+  originalPrice: p.price,
+  weight: p.weight || "1 unit",
+  deliveryTime: "10-30 mins",
+});
+
+const extractProductList = (data) => {
+  const rawResult = data?.result;
+  if (Array.isArray(data?.results)) return data.results;
+  if (Array.isArray(rawResult?.items)) return rawResult.items;
+  if (Array.isArray(rawResult)) return rawResult;
+  return [];
+};
+
+// Builds every category-derived piece of home state from the raw /categories
+// list. Kept pure (no React state) so persisted raw data can be re-hydrated —
+// header entries carry icon components, which can't be stored as JSON.
+const buildCategoryState = (dbCats = []) => {
+  const categoryMap = {};
+  const subcategoryMap = {};
+  dbCats.forEach((c) => { if (c.type === "category") categoryMap[c._id] = c; else if (c.type === "subcategory") subcategoryMap[c._id] = c; });
+  const formattedHeaders = dbCats.filter((cat) => cat.type === "header").map((cat) => {
+    const catName = cat.name;
+    const meta = CATEGORY_METADATA[catName] || CATEGORY_METADATA[catName.toUpperCase()] || { icon: Sparkles, theme: DEFAULT_CATEGORY_THEME, banner: { title: catName.toUpperCase(), subtitle: "TOP PICKS", floatingElements: "sparkles" } };
+    const IconComp = (cat.iconId && ICON_COMPONENTS[cat.iconId]) || meta.icon || Sparkles;
+    return { ...cat, id: cat._id, icon: IconComp, theme: meta.theme, banner: { ...meta.banner, textColor: "text-white" } };
+  });
+  const isAllHeader = (h) => (h.slug?.toLowerCase() === "all") || (h.name?.toLowerCase() === "all");
+  const allHeaderFromAdmin = formattedHeaders.find(isAllHeader);
+  const mergedAllCategory = allHeaderFromAdmin ? { ...ALL_CATEGORY, headerColor: allHeaderFromAdmin.headerColor || ALL_CATEGORY.headerColor, headerFontColor: allHeaderFromAdmin.headerFontColor || ALL_CATEGORY.headerFontColor, headerIconColor: allHeaderFromAdmin.headerIconColor || ALL_CATEGORY.headerIconColor, icon: allHeaderFromAdmin.icon || ALL_CATEGORY.icon } : ALL_CATEGORY;
+  return {
+    categoryMap,
+    subcategoryMap,
+    formattedHeaders,
+    categories: [mergedAllCategory, ...formattedHeaders.filter((h) => !isAllHeader(h))],
+    activeCategory: mergedAllCategory,
+    quickCategories: dbCats.filter((cat) => cat.type === "category").map((cat) => ({ id: cat._id, name: cat.name, image: cat.image || FALLBACK_PRODUCT_IMAGE })),
+  };
+};
+
+const readPersistedHomeData = (cacheKey) => {
+  try {
+    const entry = getJSON(STORAGE_KEYS.HOME_FEED_CACHE, null);
+    if (!entry || entry.key !== cacheKey || !Array.isArray(entry.dbCats) || !Array.isArray(entry.products)) return null;
+    return {
+      ...buildCategoryState(entry.dbCats),
+      products: entry.products,
+      experienceSections: Array.isArray(entry.experienceSections) ? entry.experienceSections : [],
+      offerSections: Array.isArray(entry.offerSections) ? entry.offerSections : [],
+      heroConfig: entry.heroConfig || null,
+    };
+  } catch {
+    return null;
+  }
+};
+
+const runWhenIdle = (fn) => {
+  if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+    window.requestIdleCallback(fn, { timeout: 2000 });
+  } else {
+    setTimeout(fn, 0);
+  }
+};
+
+const persistHomeData = (cacheKey, raw) => {
+  runWhenIdle(() => {
+    try {
+      const payload = { key: cacheKey, ...raw };
+      if (JSON.stringify(payload).length > HOME_FEED_MAX_CHARS) {
+        removeStorage(STORAGE_KEYS.HOME_FEED_CACHE);
+        return;
+      }
+      setJSON(STORAGE_KEYS.HOME_FEED_CACHE, payload, { ttlMs: HOME_FEED_TTL_MS });
+    } catch {
+      // Storage full / private mode: the app simply loads from the network.
+    }
+  });
+};
+
+const updatePersistedHeroConfig = (cacheKey, heroConfig) => {
+  runWhenIdle(() => {
+    try {
+      const entry = getJSON(STORAGE_KEYS.HOME_FEED_CACHE, null);
+      if (!entry || entry.key !== cacheKey) return;
+      setJSON(STORAGE_KEYS.HOME_FEED_CACHE, { ...entry, heroConfig }, { ttlMs: HOME_FEED_TTL_MS });
+    } catch {
+      // ignore
+    }
+  });
+};
+
+// In-memory cache first (same session: no refetch), then the persisted feed
+// (app reopen: paint instantly, refetch in background).
+const getCachedHomePageData = (location) => {
+  const cacheKey = getHomePageDataCacheKey(location);
+  const inMemory = homePageDataCache.get(cacheKey);
+  if (inMemory) return inMemory;
+  if (cacheKey === "home:no-location") return null;
+  return readPersistedHomeData(cacheKey);
+};
 
 const Home = () => {
   const { scrollY } = useScroll();
@@ -177,7 +304,9 @@ const Home = () => {
   const { settings } = useSettings();
   const navigate = useNavigate();
   const quickCatsRef = useRef(null);
-  const cachedHomePageData = getCachedHomePageData(currentLocation);
+  // Read once on mount (the persisted feed is parsed from localStorage).
+  const [cachedHomePageData] = useState(() => getCachedHomePageData(currentLocation));
+  const fetchSeqRef = useRef(0);
 
   const { ref: particleContainerRef, isVisible: particlesVisible } = useInViewAnimation();
   const heroRef = useRef(null);
@@ -208,10 +337,21 @@ const Home = () => {
   const [categoryMap, setCategoryMap] = useState(() => cachedHomePageData?.categoryMap || {});
   const [subcategoryMap, setSubcategoryMap] = useState(() => cachedHomePageData?.subcategoryMap || {});
   const [pendingReturn, setPendingReturn] = useState(null);
+  // Coming back to a specific section: render sections right away so the
+  // target element exists to scroll to.
+  const [hasSectionReturnTarget] = useState(
+    () => Boolean(getJSON(STORAGE_KEYS.EXPERIENCE_RETURN, null, { storage: "session" })?.sectionId),
+  );
+  const renderSectionsImmediately = hasSectionReturnTarget || Boolean(pendingReturn?.sectionId);
   const [offerSections, setOfferSections] = useState(() => cachedHomePageData?.offerSections || []);
   const [noServiceData, setNoServiceData] = useState(null);
   const [lowestPriceProducts, setLowestPriceProducts] = useState(() => cachedHomePageData?.products || []);
   const [lowestPriceLoading, setLowestPriceLoading] = useState(false);
+  // Products featured by experience sections but not in the home list
+  // (fetched individually by hydrateSelectedSectionProducts), keyed by id.
+  const [sectionOnlyProducts, setSectionOnlyProducts] = useState({});
+  const sectionOnlyProductsRef = useRef(sectionOnlyProducts);
+  useEffect(() => { sectionOnlyProductsRef.current = sectionOnlyProducts; }, [sectionOnlyProducts]);
 
   useEffect(() => {
     productsRef.current = products || [];
@@ -223,28 +363,42 @@ const Home = () => {
     }
   }, [products.length, isLoading]);
 
+  const applyCategoryState = (catState) => {
+    setCategoryMap(catState.categoryMap || {});
+    setSubcategoryMap(catState.subcategoryMap || {});
+    setCategories(catState.categories || [ALL_CATEGORY]);
+    setQuickCategories(catState.quickCategories || []);
+    setActiveCategory((prev) => {
+      const parsed = getJSON(STORAGE_KEYS.EXPERIENCE_RETURN, null, { storage: "session" });
+      if (parsed?.headerId) {
+        const match = (catState.formattedHeaders || []).find((h) => h._id === parsed.headerId);
+        if (match) return match;
+      }
+      if (!prev || prev._id === "all") return catState.activeCategory || catState.categories?.[0] || ALL_CATEGORY;
+      return (catState.categories || []).find((cat) => cat._id === prev._id) || catState.activeCategory || prev;
+    });
+  };
+
   const applyHomePageData = (data, { cacheKey, persist = true } = {}) => {
     if (!data) return;
-    setCategoryMap(data.categoryMap || {});
-    setSubcategoryMap(data.subcategoryMap || {});
-    setCategories(data.categories || [ALL_CATEGORY]);
-    setQuickCategories(data.quickCategories || []);
+    applyCategoryState(data);
     setProducts(data.products || []);
     setExperienceSections(data.experienceSections || []);
     setOfferSections(data.offerSections || []);
     if (data.heroConfig) setHeroConfig(data.heroConfig);
-    setActiveCategory((prev) => {
-      const parsed = getJSON(STORAGE_KEYS.EXPERIENCE_RETURN, null, { storage: "session" });
-      if (parsed?.headerId) {
-        const match = (data.formattedHeaders || []).find((h) => h._id === parsed.headerId);
-        if (match) return match;
-      }
-      if (!prev || prev._id === "all") return data.activeCategory || data.categories?.[0] || ALL_CATEGORY;
-      return (data.categories || []).find((cat) => cat._id === prev._id) || data.activeCategory || prev;
-    });
     if (persist && cacheKey) homePageDataCache.set(cacheKey, data);
   };
 
+  // Each request updates its own part of the page as soon as it returns,
+  // instead of waiting for the slowest of the four:
+  //  - categories  -> header tabs + quick category slider (slider shows its
+  //                   own skeleton until then)
+  //  - products + offer sections -> revealed together (both sit above the
+  //                   fold, so the top of the page doesn't jump)
+  //  - experience sections (below the fold) -> whenever they arrive
+  // Whatever is already on screen (session cache or persisted feed) stays
+  // visible while fresh data loads; the full-page skeleton is only shown when
+  // there is nothing to show yet.
   const fetchData = async ({ forceRefresh = false } = {}) => {
     const cacheKey = getHomePageDataCacheKey(currentLocation);
     if (!forceRefresh) {
@@ -252,82 +406,132 @@ const Home = () => {
       if (cached) {
         applyHomePageData(cached, { cacheKey, persist: false });
         setIsLoading(false);
+        hydrateSelectedSectionProducts(cached.experienceSections, cached.products);
         return;
       }
+      // Location changed to one we have a persisted feed for: show it now.
+      if (productsRef.current.length === 0 && cacheKey !== "home:no-location") {
+        const persisted = readPersistedHomeData(cacheKey);
+        if (persisted) applyHomePageData(persisted, { persist: false });
+      }
     }
+
+    const requestId = ++fetchSeqRef.current;
+    const isCurrent = () => fetchSeqRef.current === requestId;
+
     setIsLoading(true);
-    try {
-      const hasValidLocation = Number.isFinite(currentLocation?.latitude) && Number.isFinite(currentLocation?.longitude);
-      const productParams = { limit: 36 };
-      if (hasValidLocation) {
-        productParams.lat = currentLocation.latitude;
-        productParams.lng = currentLocation.longitude;
-      }
-      const [catRes, prodRes, expRes, sectionsRes] = await Promise.all([
-        customerApi.getCategories({ homepageOnly: true }),
-        hasValidLocation ? customerApi.getProducts(productParams) : Promise.resolve({ data: { success: true, result: { items: [] } } }),
-        customerApi.getExperienceSections({ pageType: "home" }).catch(() => null),
-        hasValidLocation ? customerApi.getOfferSections({ lat: currentLocation.latitude, lng: currentLocation.longitude }).catch(() => ({ data: {} })) : Promise.resolve({ data: { results: [] } }),
-      ]);
-      const nextHomeData = {
-        categories: [ALL_CATEGORY],
-        activeCategory: ALL_CATEGORY,
-        products: [],
-        quickCategories: [],
-        experienceSections: [],
-        offerSections: [],
-        categoryMap: {},
-        subcategoryMap: {},
-        formattedHeaders: [],
-        heroConfig: heroConfigMemoryCache.__home__ || EMPTY_HERO_CONFIG,
-      };
-      if (catRes.data.success) {
+    const hasValidLocation = Number.isFinite(currentLocation?.latitude) && Number.isFinite(currentLocation?.longitude);
+    const productParams = { limit: 36, masterLimit: HOME_MASTER_PREVIEW_LIMIT };
+    if (hasValidLocation) {
+      productParams.lat = currentLocation.latitude;
+      productParams.lng = currentLocation.longitude;
+    }
+
+    const nextHomeData = {
+      ...buildCategoryState([]),
+      products: [],
+      experienceSections: [],
+      offerSections: [],
+      heroConfig: heroConfigMemoryCache.__home__ || EMPTY_HERO_CONFIG,
+    };
+    const raw = { dbCats: [], products: [], experienceSections: [], offerSections: [] };
+    let categoriesOk = false;
+    let productsOk = false;
+
+    const categoriesTask = customerApi.getCategories({ homepageOnly: true })
+      .then((catRes) => {
+        if (!catRes?.data?.success) return;
         const dbCats = catRes.data.results || catRes.data.result || [];
-        const catMap = {};
-        const subMap = {};
-        dbCats.forEach((c) => { if (c.type === "category") catMap[c._id] = c; else if (c.type === "subcategory") subMap[c._id] = c; });
-        nextHomeData.categoryMap = catMap;
-        nextHomeData.subcategoryMap = subMap;
-        const formattedHeaders = dbCats.filter((cat) => cat.type === "header").map((cat) => {
-          const catName = cat.name;
-          const meta = CATEGORY_METADATA[catName] || CATEGORY_METADATA[catName.toUpperCase()] || { icon: Sparkles, theme: DEFAULT_CATEGORY_THEME, banner: { title: catName.toUpperCase(), subtitle: "TOP PICKS", floatingElements: "sparkles" } };
-          const IconComp = (cat.iconId && ICON_COMPONENTS[cat.iconId]) || meta.icon || Sparkles;
-          return { ...cat, id: cat._id, icon: IconComp, theme: meta.theme, banner: { ...meta.banner, textColor: "text-white" } };
-        });
-        nextHomeData.formattedHeaders = formattedHeaders;
-        const allHeaderFromAdmin = formattedHeaders.find((h) => (h.slug?.toLowerCase() === "all") || (h.name?.toLowerCase() === "all"));
-        const mergedAllCategory = allHeaderFromAdmin ? { ...ALL_CATEGORY, headerColor: allHeaderFromAdmin.headerColor || ALL_CATEGORY.headerColor, headerFontColor: allHeaderFromAdmin.headerFontColor || ALL_CATEGORY.headerFontColor, headerIconColor: allHeaderFromAdmin.headerIconColor || ALL_CATEGORY.headerIconColor, icon: allHeaderFromAdmin.icon || ALL_CATEGORY.icon } : ALL_CATEGORY;
-        nextHomeData.categories = [mergedAllCategory, ...formattedHeaders.filter((h) => !((h.slug?.toLowerCase() === "all") || (h.name?.toLowerCase() === "all")))];
-        nextHomeData.activeCategory = mergedAllCategory;
-        nextHomeData.quickCategories = dbCats.filter((cat) => cat.type === "category").map((cat) => ({ id: cat._id, name: cat.name, image: cat.image || "https://images.unsplash.com/photo-1550989460-0adf9ea622e2?auto=format&fit=crop&q=80&w=400&h=400" }));
+        const catState = buildCategoryState(dbCats);
+        raw.dbCats = dbCats;
+        Object.assign(nextHomeData, catState);
+        categoriesOk = true;
+        if (isCurrent()) applyCategoryState(catState);
+      })
+      .catch((error) => { console.error("Error loading categories:", error); });
+
+    const productsTask = (hasValidLocation
+      ? customerApi.getProducts(productParams)
+      : Promise.resolve({ data: { success: true, result: { items: [] } } }))
+      .then((prodRes) => {
+        const list = prodRes?.data?.success ? extractProductList(prodRes.data).map(mapProductForHome) : [];
+        nextHomeData.products = list;
+        raw.products = list;
+        productsOk = true;
+      })
+      .catch((error) => { console.error("Error loading products:", error); });
+
+    const offerSectionsTask = (hasValidLocation
+      ? customerApi.getOfferSections({ lat: currentLocation.latitude, lng: currentLocation.longitude }).catch(() => ({ data: {} }))
+      : Promise.resolve({ data: { results: [] } }))
+      .then((sectionsRes) => {
+        const sectionsList = sectionsRes?.data?.results || sectionsRes?.data?.result || sectionsRes?.data;
+        nextHomeData.offerSections = Array.isArray(sectionsList) ? sectionsList : [];
+        raw.offerSections = nextHomeData.offerSections;
+      });
+
+    const experienceTask = customerApi.getExperienceSections({ pageType: "home" })
+      .catch(() => null)
+      .then((expRes) => {
+        if (!expRes?.data?.success) return;
+        const list = expRes.data.result || expRes.data.results;
+        nextHomeData.experienceSections = Array.isArray(list) ? list : [];
+        raw.experienceSections = nextHomeData.experienceSections;
+        if (isCurrent()) setExperienceSections(nextHomeData.experienceSections);
+      });
+
+    const aboveFoldTask = Promise.allSettled([productsTask, offerSectionsTask]).then(() => {
+      if (!isCurrent()) return;
+      // On a failed products request keep whatever is on screen (as before).
+      if (productsOk) setProducts(nextHomeData.products);
+      setOfferSections(nextHomeData.offerSections);
+      setIsLoading(false);
+    });
+
+    await Promise.allSettled([categoriesTask, experienceTask, aboveFoldTask]);
+    if (!isCurrent()) return;
+
+    // Home sections can feature catalog items that aren't in the (capped)
+    // product list; fetch just those so the sections stay complete.
+    hydrateSelectedSectionProducts(
+      nextHomeData.experienceSections,
+      productsOk ? nextHomeData.products : productsRef.current,
+    );
+
+    // Only remember a complete, successful load — otherwise the next visit
+    // would skip the network and could get stuck on an empty/failed state.
+    if (categoriesOk && productsOk) {
+      nextHomeData.heroConfig = heroConfigMemoryCache.__home__ || nextHomeData.heroConfig;
+      homePageDataCache.set(cacheKey, nextHomeData);
+      if (cacheKey !== "home:no-location") {
+        persistHomeData(cacheKey, { ...raw, heroConfig: heroConfigMemoryCache.__home__ || null });
       }
-      if (prodRes.data.success) {
-        const rawResult = prodRes.data.result;
-        const dbProds = Array.isArray(prodRes.data.results) ? prodRes.data.results : Array.isArray(rawResult?.items) ? rawResult.items : Array.isArray(rawResult) ? rawResult : [];
-        nextHomeData.products = dbProds.map((p) => ({ ...p, id: p._id, image: p.mainImage || p.image || "https://images.unsplash.com/photo-1550989460-0adf9ea622e2?auto=format&fit=crop&q=80&w=400&h=400", price: p.salePrice || p.price, originalPrice: p.price, weight: p.weight || "1 unit", deliveryTime: "10-30 mins" }));
-      }
-      if (expRes?.data?.success) nextHomeData.experienceSections = Array.isArray(expRes.data.result || expRes.data.results) ? (expRes.data.result || expRes.data.results) : [];
-      const sectionsList = sectionsRes?.data?.results || sectionsRes?.data?.result || sectionsRes?.data;
-      nextHomeData.offerSections = Array.isArray(sectionsList) ? sectionsList : [];
-      applyHomePageData(nextHomeData, { cacheKey });
-    } catch (error) { console.error("Error:", error); } finally { setIsLoading(false); }
+    }
   };
 
-  const hydrateSelectedSectionProducts = async (sections = []) => {
-    const selectedProductIds = Array.from(new Set(sections.flatMap((s) => s?.displayType === "products" ? (s?.config?.products?.productIds || []) : []).map((id) => String(id || "").trim()).filter(Boolean)));
+  const hydrateSelectedSectionProducts = async (sections = [], existingProducts = productsRef.current) => {
+    const selectedProductIds = Array.from(new Set((sections || []).flatMap((s) => s?.displayType === "products" ? (s?.config?.products?.productIds || []) : []).map((id) => String(id || "").trim()).filter(Boolean)));
     if (!selectedProductIds.length) return;
-    const existingIds = new Set(productsRef.current.map((p) => String(p?._id || p?.id || "").trim()));
-    const missingIds = selectedProductIds.filter((id) => !existingIds.has(id));
+    const existingIds = new Set((existingProducts || []).map((p) => String(p?._id || p?.id || "").trim()));
+    const missingIds = selectedProductIds.filter((id) => !existingIds.has(id) && !sectionOnlyProductsRef.current[id]);
     if (!missingIds.length) return;
     try {
       const locationParams = Number.isFinite(currentLocation?.latitude) ? { lat: currentLocation.latitude, lng: currentLocation.longitude } : undefined;
       const missingResults = await Promise.allSettled(missingIds.map((id) => customerApi.getProductById(id, locationParams)));
       const fetchedMissing = missingResults.filter((r) => r.status === "fulfilled").flatMap((r) => { const p = r.value?.data?.result || r.value?.data?.results; return Array.isArray(p) ? p : (p ? [p] : []); }).map((p) => ({ ...p, id: p._id, image: p.mainImage || p.image || "https://images.unsplash.com/photo-1550989460-0adf9ea622e2?auto=format&fit=crop&q=80&w=400&h=400", price: p.salePrice || p.price, originalPrice: p.price, weight: p.weight || "1 unit", deliveryTime: "10-30 mins" }));
-      if (fetchedMissing.length) setProducts((prev) => { const merged = [...prev]; const mergedIds = new Set(merged.map((p) => String(p?._id || p?.id || "").trim())); fetchedMissing.forEach((p) => { const key = String(p?._id || p?.id || "").trim(); if (!mergedIds.has(key)) { merged.push(p); mergedIds.add(key); } }); return merged; });
+      // Kept separate from `products` so these only feed the sections that
+      // feature them, not the "Lowest Price" grid.
+      if (fetchedMissing.length) setSectionOnlyProducts((prev) => { const next = { ...prev }; fetchedMissing.forEach((p) => { const key = String(p?._id || p?.id || "").trim(); if (key) next[key] = p; }); return next; });
     } catch (e) {}
   };
 
-  useEffect(() => { fetchData(); }, [currentLocation?.latitude, currentLocation?.longitude]);
+  useEffect(() => {
+    // Availability/stock depends on location: drop section-only products
+    // fetched for the previous location before loading the new one.
+    sectionOnlyProductsRef.current = {};
+    setSectionOnlyProducts((prev) => (Object.keys(prev).length ? {} : prev));
+    fetchData();
+  }, [currentLocation?.latitude, currentLocation?.longitude]);
   const headerSectionsCache = useRef(headerSectionsMemoryCache);
   const heroConfigCache = useRef(heroConfigMemoryCache);
 
@@ -356,7 +560,7 @@ const Home = () => {
         if (!payload || (payload.banners?.items?.length === 0 && !payload.categoryIds?.length)) { const homeRes = await customerApi.getHeroConfig({ pageType: "home" }); if (homeRes.data?.success && homeRes.data?.result) payload = homeRes.data.result; }
         const resolved = payload && (payload.banners?.items?.length > 0 || payload.categoryIds?.length > 0) ? { banners: payload.banners || { items: [] }, categoryIds: payload.categoryIds || [] } : { banners: { items: [] }, categoryIds: [] };
         heroConfigCache.current[cacheKey] = resolved;
-        if (cacheKey === "__home__") { const homeCacheKey = getHomePageDataCacheKey(currentLocation); const cachedHomeData = homePageDataCache.get(homeCacheKey); if (cachedHomeData) homePageDataCache.set(homeCacheKey, { ...cachedHomeData, heroConfig: resolved }); }
+        if (cacheKey === "__home__") { const homeCacheKey = getHomePageDataCacheKey(currentLocation); const cachedHomeData = homePageDataCache.get(homeCacheKey); if (cachedHomeData) homePageDataCache.set(homeCacheKey, { ...cachedHomeData, heroConfig: resolved }); if (homeCacheKey !== "home:no-location") updatePersistedHeroConfig(homeCacheKey, resolved); }
         setHeroConfig(resolved);
       } catch (e) { setHeroConfig(EMPTY_HERO_CONFIG); }
     };
@@ -377,6 +581,7 @@ const Home = () => {
       try {
         const productParams = {
           limit: 36,
+          masterLimit: HOME_MASTER_PREVIEW_LIMIT,
           headerId: activeCategory._id,
         };
         if (hasValidLocation) {
@@ -443,7 +648,7 @@ const Home = () => {
   const handleBannerTransitionEnd = () => { if (mobileBannerIndex === 2) { setIsInstantBannerJump(true); setMobileBannerIndex(0); } };
   useEffect(() => { if (!isInstantBannerJump) return; const id = requestAnimationFrame(() => setIsInstantBannerJump(false)); return () => cancelAnimationFrame(id); }, [isInstantBannerJump]);
 
-  const productsById = useMemo(() => { const map = {}; products.forEach((p) => { map[p._id || p.id] = p; }); return map; }, [products]);
+  const productsById = useMemo(() => { const map = { ...sectionOnlyProducts }; products.forEach((p) => { map[p._id || p.id] = p; }); return map; }, [products, sectionOnlyProducts]);
   const effectiveQuickCategories = useMemo(() => {
     const ids = heroConfig.categoryIds || [];
     if (ids.length > 0) { const resolved = ids.map((id) => categoryMap[id]).filter(Boolean).map((c) => ({ id: c._id, name: c.name, image: c.image || "https://images.unsplash.com/photo-1550989460-0adf9ea622e2?auto=format&fit=crop&q=80&w=400&h=400" })); if (resolved.length > 0) return resolved; }
@@ -451,6 +656,14 @@ const Home = () => {
   }, [heroConfig.categoryIds, categoryMap, quickCategories]);
 
   const sectionsForRenderer = headerSections.length ? headerSections : experienceSections;
+  const hasBottomSections = sectionsForRenderer.length > 0;
+
+  // Once the top of the page is on screen, quietly download the bottom
+  // sections' code so it is ready by the time the user scrolls down.
+  useEffect(() => {
+    if (isLoading || !hasBottomSections) return;
+    runWhenIdle(() => { loadSectionRenderer().catch(() => {}); });
+  }, [isLoading, hasBottomSections]);
   const isMobile = useMemo(() => isMobileOrWebView(), []);
   const opacity = useTransform(scrollY, (heroVisible && !isMobile) ? [0, 300] : [0, 0], [1, 0.6]);
   const y = useTransform(scrollY, (heroVisible && !isMobile) ? [0, 300] : [0, 0], [0, 80]);
@@ -510,7 +723,14 @@ const Home = () => {
 
           {sectionsForRenderer.length > 0 && (
             <div className="container mx-auto px-4 md:px-8 lg:px-[50px] py-10 md:py-16">
-              <SectionRenderer sections={sectionsForRenderer} productsById={productsById} categoriesById={categoryMap} subcategoriesById={subcategoryMap} />
+              <DeferredSection
+                forceVisible={renderSectionsImmediately}
+                placeholder={<BottomSectionsPlaceholder />}
+              >
+                <Suspense fallback={<BottomSectionsPlaceholder />}>
+                  <SectionRenderer sections={sectionsForRenderer} productsById={productsById} categoriesById={categoryMap} subcategoriesById={subcategoryMap} />
+                </Suspense>
+              </DeferredSection>
             </div>
           )}
         </>

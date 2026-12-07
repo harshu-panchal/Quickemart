@@ -18,6 +18,7 @@ import {
 import { structuredRequestLogger, correlationIdMiddleware } from "./app/middleware/requestLogger.js";
 import { trackInFlightRequests } from "./app/middleware/metricsMiddleware.js";
 import { errorHandler, notFoundHandler } from "./app/middleware/errorMiddleware.js";
+import { createImageResizeMiddleware } from "./app/middleware/imageResize.js";
 import { getProcessRole, isComponentEnabled } from "./app/core/processRole.js";
 import { startup } from "./app/core/startup.js";
 import {
@@ -165,6 +166,35 @@ function createApp() {
   }));
   app.use(helmet());
   app.use(cors(corsOptions));
+
+  // Locally-stored uploads (products/categories/banners/delivery/docs/etc.),
+  // served as static files. Existing Cloudinary-hosted URLs on older records
+  // are unaffected — they're absolute res.cloudinary.com URLs.
+  //
+  // Mounted BEFORE the global API rate limiter: a single home screen loads
+  // dozens of images, and many mobile users share one carrier IP, so counting
+  // image requests against the API limit caused 429s (missing images) and
+  // added a Redis round-trip to every image.
+  //
+  // `?w=<width>` returns a resized copy (see imageResize.js); without it, or
+  // if resizing fails for any reason, the original file is served unchanged.
+  //
+  // helmet()'s default Cross-Origin-Resource-Policy: same-origin blocks the
+  // frontend (a different origin/port) from loading these images, so relax
+  // it only for this route rather than weakening helmet's defaults globally.
+  const uploadsRoot = path.join(__dirname, "public", "uploads");
+  const allowCrossOriginImages = (req, res, next) => {
+    res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+    next();
+  };
+  const imageResize = createImageResizeMiddleware(uploadsRoot);
+  // Upload filenames are unique (uuid + timestamp), so browsers can keep them
+  // for a long time instead of re-checking every image on every visit.
+  const serveUploads = express.static(uploadsRoot, { maxAge: "30d" });
+
+  app.use("/uploads", allowCrossOriginImages, imageResize, serveUploads);
+  app.use("/api/uploads", allowCrossOriginImages, imageResize, serveUploads);
+
   app.use(globalApiRateLimiter);
 
   // PhonePe webhook needs raw body for signature verification
@@ -178,30 +208,6 @@ function createApp() {
 
   app.use(express.json({ limit: process.env.API_JSON_LIMIT || "1mb" }));
   app.use(express.urlencoded({ limit: process.env.API_URLENCODED_LIMIT || "1mb", extended: true }));
-
-  // Locally-stored uploads (products/categories/banners/delivery/docs/etc.),
-  // served as static files. Existing Cloudinary-hosted URLs on older records
-  // are unaffected — they're absolute res.cloudinary.com URLs.
-  // helmet()'s default Cross-Origin-Resource-Policy: same-origin blocks the
-  // frontend (a different origin/port) from loading these images, so relax
-  // it only for this route rather than weakening helmet's defaults globally.
-  app.use(
-    "/uploads",
-    (req, res, next) => {
-      res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
-      next();
-    },
-    express.static(path.join(__dirname, "public", "uploads")),
-  );
-
-  app.use(
-    "/api/uploads",
-    (req, res, next) => {
-      res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
-      next();
-    },
-    express.static(path.join(__dirname, "public", "uploads")),
-  );
 
   // Root endpoint
   app.get("/", (req, res) => {

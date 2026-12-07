@@ -55,11 +55,32 @@ function isProductTextSearchEnabled() {
   );
 }
 
+// Raw GPS coordinates are unique per device (e.g. 22.7196123), which made
+// every customer a cache miss. Bucket them to ~110 m — the same precision the
+// offer-sections cache already uses — so nearby customers share results.
+const PRODUCT_LIST_COORD_KEYS = new Set(["lat", "lng"]);
+
+function normalizeProductListKeyValue(key, value) {
+  const raw = String(value ?? "").trim().toLowerCase();
+  if (PRODUCT_LIST_COORD_KEYS.has(key)) {
+    const num = Number(raw);
+    if (raw !== "" && Number.isFinite(num)) return num.toFixed(3);
+  }
+  return raw;
+}
+
+function parseMasterLimit(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return null;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0) return null;
+  return Math.min(value, 100);
+}
+
 function buildProductListKey(queryParams) {
   const sorted = Object.keys(queryParams)
     .sort()
     .reduce((acc, k) => {
-      acc[k] = String(queryParams[k] ?? "").trim().toLowerCase();
+      acc[k] = normalizeProductListKeyValue(k, queryParams[k]);
       return acc;
     }, {});
   return buildKey("catalog", "productList", JSON.stringify(sorted));
@@ -248,6 +269,9 @@ export const getProducts = async (req, res) => {
       lng,
     } = req.query;
     const enforceRadius = isCustomerVisibilityRequest(req);
+    // Optional cap on master-catalog placeholders appended to the list:
+    // null = no cap (legacy behaviour), 0 = none, 1..100 = at most that many.
+    const masterLimit = parseMasterLimit(req.query.masterLimit);
 
     const query = {};
     if (search) {
@@ -428,7 +452,17 @@ export const getProducts = async (req, res) => {
         const existingSlugs = new Set(rawProducts.map(p => p.slug));
         const existingNames = new Set(rawProducts.map(p => String(p.name || '').toLowerCase()));
 
-        const allMaster = await MasterProduct.find(masterQuery).lean();
+        // Callers that only show a preview (the customer home screen) pass
+        // ?masterLimit=N so this doesn't return the whole master catalog on
+        // every request. Without it the behaviour is unchanged: category and
+        // search screens still receive every matching catalog item.
+        let masterCursor = MasterProduct.find(masterQuery);
+        if (masterLimit !== null) {
+          // Fetch a few extra to make up for ones filtered out below as
+          // duplicates of seller listings already on this page.
+          masterCursor = masterCursor.sort({ _id: -1 }).limit(masterLimit + rawProducts.length);
+        }
+        const allMaster = masterLimit === 0 ? [] : await masterCursor.lean();
 
         masterProducts = allMaster
           .filter(
@@ -462,6 +496,7 @@ export const getProducts = async (req, res) => {
             isMasterProduct: true,
             isOutOfStock: true
           }));
+        if (masterLimit !== null) masterProducts = masterProducts.slice(0, masterLimit);
       } catch (err) {
         logger.error("Failed to query master products for customer view", { error: err });
       }

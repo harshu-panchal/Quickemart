@@ -71,12 +71,24 @@ export default defineConfig({
         manualChunks(id) {
           if (!id.includes('node_modules')) return
 
+          // React core gets its own chunk. Without this, Rollup puts React into
+          // whichever manual chunk imports it first (it was landing in the
+          // charts chunk), forcing every screen to download that whole chunk.
+          if (/[\\/]node_modules[\\/](react|react-dom|scheduler|react-is|use-sync-external-store)[\\/]/.test(id)) {
+            return 'vendor-react'
+          }
+
+          // Charts are only used by admin/seller dashboards; keep them out of
+          // the MUI chunk the customer home screen loads (MUI icons).
+          if (id.includes('recharts') || id.includes('d3-') || id.includes('victory-vendor')) {
+            return 'vendor-charts'
+          }
+
           if (
             id.includes('@mui/material') ||
             id.includes('@mui/icons-material') ||
             id.includes('@emotion/react') ||
-            id.includes('@emotion/styled') ||
-            id.includes('recharts')
+            id.includes('@emotion/styled')
           ) {
             return 'vendor-ui'
           }

@@ -29,7 +29,7 @@ const getItemStockLimit = (item) => {
 };
 
 const ProductCard = React.memo(
-  ({ product, badge, className, compact = false, neutralBg = false }) => {
+  ({ product, badge, className, compact = false, neutralBg = false, priority = false }) => {
     const { toggleWishlist: toggleWishlistGlobal, isInWishlist } =
       useWishlist();
     const { cart, addToCart, updateQuantity, removeFromCart } = useCart();
@@ -55,6 +55,26 @@ const ProductCard = React.memo(
         ""
       );
     }, [product]);
+
+    const imageSrc = React.useMemo(() => applyCloudinaryTransform(productImage), [productImage]);
+
+    // Shimmer placeholder until the image has actually painted, so cards show
+    // a coloured block immediately instead of popping in one by one.
+    const [imageReady, setImageReady] = React.useState(false);
+    React.useEffect(() => {
+      const el = imageRef.current;
+      // Already in the browser cache -> no shimmer flash.
+      setImageReady(Boolean(el && el.complete && el.naturalWidth > 0));
+    }, [imageSrc]);
+    const markImageReady = React.useCallback(() => setImageReady(true), []);
+    const handleImageError = React.useCallback((event) => {
+      // The app-wide fallback (core/utils/imageFallback.js) runs first and swaps a
+      // failed resized URL for the original. If that original is still loading,
+      // keep the shimmer and let its onLoad reveal it.
+      const el = event.currentTarget;
+      if ((el.getAttribute("src") || "") !== imageSrc && !el.complete) return;
+      setImageReady(true);
+    }, [imageSrc]);
 
 
 
@@ -308,15 +328,25 @@ const ProductCard = React.memo(
 
           <div
             className={cn(
-              "block w-full overflow-hidden flex items-center justify-center transition-transform duration-500 group-hover:scale-105 aspect-square",
+              "relative block w-full overflow-hidden flex items-center justify-center transition-transform duration-500 group-hover:scale-105 aspect-square",
               compact || neutralBg ? "bg-white/70" : "bg-white/50"
             )}>
+            {!imageReady && (
+              <div aria-hidden="true" className="absolute inset-0 skeleton-shimmer rounded-lg" />
+            )}
             <img
               ref={imageRef}
-              src={applyCloudinaryTransform(productImage)}
+              src={imageSrc}
               alt={product.name}
-              loading="lazy"
-              className="w-full h-full object-cover mix-blend-multiply"
+              loading={priority ? "eager" : "lazy"}
+              fetchPriority={priority ? "high" : "auto"}
+              decoding="async"
+              onLoad={markImageReady}
+              onError={handleImageError}
+              className={cn(
+                "relative w-full h-full object-cover mix-blend-multiply transition-opacity duration-300",
+                imageReady ? "opacity-100" : "opacity-0"
+              )}
             />
           </div>
         </div>

@@ -1,5 +1,5 @@
 import React, { lazy, useMemo, useEffect, Suspense } from 'react';
-import { createBrowserRouter, RouterProvider, Outlet, Navigate } from 'react-router-dom';
+import { createBrowserRouter, RouterProvider, Outlet, Navigate, useLocation } from 'react-router-dom';
 import ProtectedRoute from '../guards/ProtectedRoute';
 import RoleGuard from '../guards/RoleGuard';
 import { UserRole } from '../constants/roles';
@@ -14,12 +14,23 @@ import { ProductDetailProvider } from '../../modules/customer/context/ProductDet
 import { LocationProvider } from '../../modules/customer/context/LocationContext';
 import ScrollToTop from '../../modules/customer/components/shared/ScrollToTop';
 
+import {
+    HomeLandingSkeleton,
+    CategoryPageSkeleton,
+    ProductDetailSkeleton,
+    SearchPageSkeleton,
+    ProductGridSkeleton,
+} from '../../modules/customer/components/skeletons';
+
 // Public Pages
-import Auth from '../../modules/seller/pages/Auth';
 import ApplicationPending from '../../modules/seller/pages/ApplicationPending';
-import AdminAuth from '../../modules/admin/pages/AdminAuth';
-import DeliveryAuth from '../../modules/delivery/pages/DeliveryAuth';
-import CustomerAuth from '../../modules/customer/pages/CustomerAuth';
+// Login screens are lazy: each pulls in animation libraries (framer-motion,
+// lottie) and large background images that a customer opening the home
+// screen never needs. They render under App.jsx's <Suspense> fallback.
+const Auth = lazy(() => import('../../modules/seller/pages/Auth'));
+const AdminAuth = lazy(() => import('../../modules/admin/pages/AdminAuth'));
+const DeliveryAuth = lazy(() => import('../../modules/delivery/pages/DeliveryAuth'));
+const CustomerAuth = lazy(() => import('../../modules/customer/pages/CustomerAuth'));
 
 // Customer Pages (lazy-loaded)
 const Home = lazy(() => import('../../modules/customer/pages/Home'));
@@ -57,6 +68,22 @@ const DeliveryModule = lazy(() => import('../../modules/delivery/routes/index'))
 
 import CustomerLayout from '../../modules/customer/components/layout/CustomerLayout';
 
+// Shown while a customer page's code downloads: a skeleton shaped like the
+// page being opened instead of a blank "Loading..." screen.
+const CustomerRouteFallback = () => {
+    const { pathname } = useLocation();
+    if (pathname === '/') return <HomeLandingSkeleton />;
+    if (pathname.startsWith('/category')) return <CategoryPageSkeleton />;
+    if (pathname.startsWith('/product/')) return <ProductDetailSkeleton />;
+    if (pathname.startsWith('/search')) return <SearchPageSkeleton />;
+    return (
+        <div className="container mx-auto min-h-screen px-4 py-6 md:px-8" aria-hidden="true">
+            <div className="mb-6 h-8 w-48 rounded-lg ds-skeleton" />
+            <ProductGridSkeleton count={6} compact={true} />
+        </div>
+    );
+};
+
 const CustomerLayoutWrapper = () => {
     useEffect(() => {
         setActiveRole(ROLES.CUSTOMER);
@@ -70,7 +97,7 @@ const CustomerLayoutWrapper = () => {
                         <ProductDetailProvider>
                             <ScrollToTop />
                             <CustomerLayout>
-                                <Suspense fallback={<div className="flex h-screen items-center justify-center font-outfit">Loading...</div>}>
+                                <Suspense fallback={<CustomerRouteFallback />}>
                                     <Outlet />
                                 </Suspense>
                             </CustomerLayout>

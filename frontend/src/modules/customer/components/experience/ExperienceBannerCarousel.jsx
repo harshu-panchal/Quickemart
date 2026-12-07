@@ -81,9 +81,11 @@ const ExperienceBannerCarousel = ({ section, items, fullWidth = false, slideGap 
     }
   };
 
+  // Same transform string as the hero preload in Home.jsx, so the preloaded
+  // image is reused instead of downloaded twice. Locally stored banners get a
+  // resized copy from our server; the original is used if that ever fails.
   const getBannerOptimizedSrc = React.useCallback((url) => {
     if (!url) return url;
-    if (!isCloudinaryUrl(url)) return url;
     return applyCloudinaryTransform(url, "f_auto,q_auto,c_scale,w_824");
   }, []);
 
