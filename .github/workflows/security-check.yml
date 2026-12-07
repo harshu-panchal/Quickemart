@@ -1,0 +1,20 @@
+name: security-check
+
+# Fails the run (red X on the commit / PR) if the known init/postcss malware
+# is pushed to the repository. See scripts/security-check.cjs.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: node scripts/security-check.cjs

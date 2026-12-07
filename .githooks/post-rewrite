@@ -1,0 +1,5 @@
+#!/bin/sh
+# After pull/checkout: loudly warn (cannot block) if the known malware arrived.
+# See scripts/security-check.cjs and .githooks/README.md
+SECURITY_CHECK_QUIET=1 node "$(git rev-parse --show-toplevel)/scripts/security-check.cjs" --warn
+exit 0

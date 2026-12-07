@@ -5,6 +5,7 @@
   "main": "index.js",
   "type": "module",
   "scripts": {
+    "predev": "node ../scripts/security-check.cjs",
     "dev": "nodemon index.js",
     "start": "node index.js",
     "worker": "node worker.js",
