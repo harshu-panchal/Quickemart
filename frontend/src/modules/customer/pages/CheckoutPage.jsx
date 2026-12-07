@@ -853,6 +853,10 @@ const CheckoutPage = () => {
 
     const params = {
       limit: 10,
+      // Seller listings only: catalog placeholders have no price/stock and
+      // can't be added to the cart; without this the response carried the
+      // whole catalog (~5 MB) for 10 suggestions.
+      masterLimit: 0,
       lat: currentLocation.latitude,
       lng: currentLocation.longitude,
     };

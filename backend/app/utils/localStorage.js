@@ -41,11 +41,15 @@ const MIME_EXTENSION_MAP = {
     "application/pdf": "pdf",
 };
 
+// Host prefix for stored upload URLs. Without PUBLIC_SERVER_URL the URL is
+// stored as a plain path ("/uploads/...") instead of "http://localhost:7000/...":
+// a localhost address saved in a shared database breaks for every other
+// machine, while the apps resolve a plain path against their own API host.
 function getPublicServerUrl() {
     const configured = String(process.env.PUBLIC_SERVER_URL || "").trim();
-    if (configured) return configured.replace(/\/+$/, "");
-    const port = process.env.PORT || "7000";
-    return `http://localhost:${port}`;
+    if (!configured) return "";
+    const base = configured.replace(/\/+$/, "");
+    return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(base) ? "" : base;
 }
 
 // Sanitizes a caller-supplied folder string (e.g. "delivery/profiles",

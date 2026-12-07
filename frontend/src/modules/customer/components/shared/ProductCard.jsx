@@ -8,6 +8,8 @@ import { useCart } from "../../context/CartContext";
 import { useToast } from "@shared/components/ui/Toast";
 import { useCartAnimation } from "../../context/CartAnimationContext";
 import { applyCloudinaryTransform } from "@/core/utils/imageUtils";
+import { isKnownBrokenImage } from "@/core/utils/imageFallback";
+import { ImageOff } from "lucide-react";
 
 import { motion, AnimatePresence } from "framer-motion";
 import { Clock } from "lucide-react";
@@ -67,13 +69,18 @@ const ProductCard = React.memo(
       setImageReady(Boolean(el && el.complete && el.naturalWidth > 0));
     }, [imageSrc]);
     const markImageReady = React.useCallback(() => setImageReady(true), []);
+    // Which src failed for good. Compared with the current src, so a product
+    // whose image changes gets a fresh attempt without a reset effect.
+    const [failedImageSrc, setFailedImageSrc] = React.useState(null);
+    const imageFailed =
+      !imageSrc || failedImageSrc === imageSrc || isKnownBrokenImage(imageSrc);
     const handleImageError = React.useCallback((event) => {
       // The app-wide fallback (core/utils/imageFallback.js) runs first and swaps a
       // failed resized URL for the original. If that original is still loading,
-      // keep the shimmer and let its onLoad reveal it.
+      // keep the shimmer and let its onLoad (or this handler again) decide.
       const el = event.currentTarget;
       if ((el.getAttribute("src") || "") !== imageSrc && !el.complete) return;
-      setImageReady(true);
+      setFailedImageSrc(imageSrc);
     }, [imageSrc]);
 
 
@@ -331,23 +338,40 @@ const ProductCard = React.memo(
               "relative block w-full overflow-hidden flex items-center justify-center transition-transform duration-500 group-hover:scale-105 aspect-square",
               compact || neutralBg ? "bg-white/70" : "bg-white/50"
             )}>
-            {!imageReady && (
-              <div aria-hidden="true" className="absolute inset-0 skeleton-shimmer rounded-lg" />
+            {imageFailed ? (
+              // Image file missing/unreachable: a calm placeholder instead of a
+              // broken-image icon or an endless shimmer.
+              <div
+                role="img"
+                aria-label={product.name}
+                className="absolute inset-0 flex flex-col items-center justify-center gap-1 rounded-lg bg-slate-100 text-slate-400"
+              >
+                <ImageOff size={compact ? 20 : 26} strokeWidth={1.75} aria-hidden="true" />
+                <span className="px-2 text-center text-[9px] font-semibold leading-tight line-clamp-2">
+                  {product.name}
+                </span>
+              </div>
+            ) : (
+              <>
+                {!imageReady && (
+                  <div aria-hidden="true" className="absolute inset-0 skeleton-shimmer rounded-lg" />
+                )}
+                <img
+                  ref={imageRef}
+                  src={imageSrc}
+                  alt={product.name}
+                  loading={priority ? "eager" : "lazy"}
+                  fetchPriority={priority ? "high" : "auto"}
+                  decoding="async"
+                  onLoad={markImageReady}
+                  onError={handleImageError}
+                  className={cn(
+                    "relative w-full h-full object-cover mix-blend-multiply transition-opacity duration-300",
+                    imageReady ? "opacity-100" : "opacity-0"
+                  )}
+                />
+              </>
             )}
-            <img
-              ref={imageRef}
-              src={imageSrc}
-              alt={product.name}
-              loading={priority ? "eager" : "lazy"}
-              fetchPriority={priority ? "high" : "auto"}
-              decoding="async"
-              onLoad={markImageReady}
-              onError={handleImageError}
-              className={cn(
-                "relative w-full h-full object-cover mix-blend-multiply transition-opacity duration-300",
-                imageReady ? "opacity-100" : "opacity-0"
-              )}
-            />
           </div>
         </div>
 

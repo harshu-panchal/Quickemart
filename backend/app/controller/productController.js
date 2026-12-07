@@ -272,6 +272,14 @@ export const getProducts = async (req, res) => {
     // Optional cap on master-catalog placeholders appended to the list:
     // null = no cap (legacy behaviour), 0 = none, 1..100 = at most that many.
     const masterLimit = parseMasterLimit(req.query.masterLimit);
+    // Opt-in: paginate seller listings + catalog items as one list (see below).
+    const combinedPaging = ["1", "true"].includes(
+      String(req.query.combinedPaging || "").trim().toLowerCase(),
+    );
+    const broadSearch = ["1", "true"].includes(
+      String(req.query.broadSearch || "").trim().toLowerCase(),
+    );
+    let broadSearchRegex = null;
 
     const query = {};
     if (search) {
@@ -283,11 +291,22 @@ export const getProducts = async (req, res) => {
           // P3-5: substring search is preserved (so customer-facing UX
           // doesn't shift) but the term is now regex-escaped to avoid
           // injection and runtime errors on `(`, `*`, etc.
-          query.name = buildSearchRegex(term, { anchored: false });
+          const searchRegex = buildSearchRegex(term, { anchored: false });
+          if (broadSearch) {
+            // Customer search screen: match brand and tags too, like its old
+            // in-browser search did (catalog items use searchTags, below).
+            broadSearchRegex = searchRegex;
+            query.$and = [
+              { $or: [{ name: searchRegex }, { brand: searchRegex }, { tags: searchRegex }] },
+            ];
+          } else {
+            query.name = searchRegex;
+          }
         }
 
-        // Log user product search activity
-        logActivity({
+        // Log user product search activity (once per search, not again for
+        // every further page of results)
+        if (Number(req.query.page || 1) <= 1) logActivity({
           req,
           role: req.user?.role || "customer",
           action: "PRODUCT_SEARCH",
@@ -432,6 +451,7 @@ export const getProducts = async (req, res) => {
       // Query Master Catalog products that have no seller offers listed in this area/query
       // (Only for customer visibility search, skip when a specific seller is queried)
       let masterProducts = [];
+      let masterTotalForPaging = 0;
       const hasSpecificSellerQuery = !!(query.sellerId || (requestedSellerIds && requestedSellerIds.length > 0));
       if (!hasSpecificSellerQuery) {
         try {
@@ -444,33 +464,75 @@ export const getProducts = async (req, res) => {
             if (query.subcategoryId) masterQuery.subcategoryId = query.subcategoryId;
           }
           if (query.name) masterQuery.name = query.name;
+          if (broadSearchRegex) {
+            masterQuery.$and = [
+              {
+                $or: [
+                  { name: broadSearchRegex },
+                  { brand: broadSearchRegex },
+                  { searchTags: broadSearchRegex },
+                ],
+              },
+            ];
+          }
           if (query.$text) masterQuery.$text = query.$text;
 
-        const existingMasterIds = new Set(
-          rawProducts.map((p) => (p.masterProductId ? String(p.masterProductId) : null)).filter(Boolean)
-        );
-        const existingSlugs = new Set(rawProducts.map(p => p.slug));
-        const existingNames = new Set(rawProducts.map(p => String(p.name || '').toLowerCase()));
+        // A catalog item is hidden when a seller already lists it.
+        const buildSellerListingMatcher = (listings) => {
+          const ids = new Set(
+            listings
+              .map((p) => p.masterProductId?._id || p.masterProductId)
+              .filter(Boolean)
+              .map(String),
+          );
+          const slugs = new Set(listings.map((p) => p.slug).filter(Boolean));
+          const names = new Set(listings.map((p) => String(p.name || '').toLowerCase()));
+          return (mp) =>
+            ids.has(String(mp._id)) ||
+            slugs.has(mp.slug) ||
+            names.has(String(mp.name || '').toLowerCase());
+        };
 
-        // Callers that only show a preview (the customer home screen) pass
-        // ?masterLimit=N so this doesn't return the whole master catalog on
-        // every request. Without it the behaviour is unchanged: category and
-        // search screens still receive every matching catalog item.
-        let masterCursor = MasterProduct.find(masterQuery);
-        if (masterLimit !== null) {
-          // Fetch a few extra to make up for ones filtered out below as
-          // duplicates of seller listings already on this page.
-          masterCursor = masterCursor.sort({ _id: -1 }).limit(masterLimit + rawProducts.length);
+        let allMaster;
+        if (combinedPaging) {
+          // ?combinedPaging=true: page/limit apply to the whole list — seller
+          // listings first, then catalog items — instead of appending every
+          // matching catalog item to each page. Only this page's catalog
+          // documents are loaded in full.
+          const [sellerListings, candidates] = await Promise.all([
+            Product.find(finalQuery).select("masterProductId slug name").lean(),
+            MasterProduct.find(masterQuery).select("_id slug name").sort({ _id: -1 }).lean(),
+          ]);
+          const isListedBySeller = buildSellerListingMatcher(sellerListings);
+          const visible = candidates.filter((mp) => !isListedBySeller(mp));
+          masterTotalForPaging = visible.length;
+
+          const start = Math.max(0, skip - total);
+          const count = Math.max(0, limit - rawProducts.length);
+          const pageIds = visible.slice(start, start + count).map((mp) => mp._id);
+          const docs = pageIds.length
+            ? await MasterProduct.find({ _id: { $in: pageIds } }).lean()
+            : [];
+          const byId = new Map(docs.map((d) => [String(d._id), d]));
+          allMaster = pageIds.map((id) => byId.get(String(id))).filter(Boolean);
+        } else {
+          // Callers that only show a preview (the customer home screen) pass
+          // ?masterLimit=N so this doesn't return the whole master catalog on
+          // every request. Without it or combinedPaging the behaviour is
+          // unchanged: every matching catalog item is appended.
+          let masterCursor = MasterProduct.find(masterQuery);
+          if (masterLimit !== null) {
+            // Fetch a few extra to make up for ones filtered out below as
+            // duplicates of seller listings already on this page.
+            masterCursor = masterCursor.sort({ _id: -1 }).limit(masterLimit + rawProducts.length);
+          }
+          const isListedBySeller = buildSellerListingMatcher(rawProducts);
+          allMaster = masterLimit === 0
+            ? []
+            : (await masterCursor.lean()).filter((mp) => !isListedBySeller(mp));
         }
-        const allMaster = masterLimit === 0 ? [] : await masterCursor.lean();
 
         masterProducts = allMaster
-          .filter(
-            (mp) =>
-              !existingMasterIds.has(String(mp._id)) &&
-              !existingSlugs.has(mp.slug) &&
-              !existingNames.has(String(mp.name || '').toLowerCase())
-          )
           .map(mp => ({
             _id: mp._id,
             name: mp.name,
@@ -496,14 +558,14 @@ export const getProducts = async (req, res) => {
             isMasterProduct: true,
             isOutOfStock: true
           }));
-        if (masterLimit !== null) masterProducts = masterProducts.slice(0, masterLimit);
+        if (!combinedPaging && masterLimit !== null) masterProducts = masterProducts.slice(0, masterLimit);
       } catch (err) {
         logger.error("Failed to query master products for customer view", { error: err });
       }
       }
 
       const combinedRaw = [...rawProducts, ...masterProducts];
-      const combinedTotal = total + masterProducts.length;
+      const combinedTotal = total + (combinedPaging ? masterTotalForPaging : masterProducts.length);
 
       // Collect unique category IDs (headerId, categoryId, subcategoryId) and seller IDs
       const categoryIdSet = new Set();

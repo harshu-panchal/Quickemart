@@ -1,10 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
-import { ChevronLeft, Heart, Search, Minus, Plus } from 'lucide-react';
-import { motion, AnimatePresence } from 'framer-motion';
-import { useCart } from '../context/CartContext';
-import { useWishlist } from '../context/WishlistContext';
-import { useToast } from '@shared/components/ui/Toast';
+import { ChevronLeft } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { applyCloudinaryTransform } from '@/core/utils/imageUtils';
 
@@ -13,11 +9,13 @@ import ProductDetailSheet from '../components/shared/ProductDetailSheet';
 import { useProductDetail } from '../context/ProductDetailContext';
 import { customerApi } from '../services/customerApi';
 import MiniCart from '../components/shared/MiniCart';
-import SectionRenderer from "../components/experience/SectionRenderer";
 import { useLocation as useAppLocation } from '../context/LocationContext';
-import { useSettings } from '@core/context/SettingsContext';
-import Lottie from 'lottie-react';
-import { CategoryPageSkeleton } from '../components/skeletons';
+import LazyLottie from '@shared/components/LazyLottie';
+import InfiniteScrollSentinel from '@shared/components/InfiniteScrollSentinel';
+import { CategoryPageSkeleton, ProductCardSkeleton } from '../components/skeletons';
+import { usePagedProducts } from '../hooks/usePagedProducts';
+
+const PAGE_SIZE = 24;
 
 const matchesCat = (item, target) => {
     if (!item || !target) return false;
@@ -29,157 +27,117 @@ const matchesCat = (item, target) => {
     return idMatch || slugMatch || nameMatch;
 };
 
+// catId may point to a header, a category, or a subcategory - resolve it at
+// whichever level it lives so the page and sidebar populate correctly.
+const resolveCategory = (tree, catId) => {
+    for (const header of tree) {
+        if (matchesCat(header, catId)) return { currentCat: header, sidebarChildren: header.children || [] };
+        for (const cat of header.children || []) {
+            if (matchesCat(cat, catId)) return { currentCat: cat, sidebarChildren: cat.children || [] };
+            for (const sub of cat.children || []) {
+                // Show sibling subcategories under the same parent category.
+                if (matchesCat(sub, catId)) return { currentCat: sub, sidebarChildren: cat.children || [] };
+            }
+        }
+    }
+    return { currentCat: null, sidebarChildren: [] };
+};
+
+const GridSkeleton = ({ count = 6 }) =>
+    Array.from({ length: count }).map((_, i) => <ProductCardSkeleton key={`sk-${i}`} compact={true} />);
+
 const CategoryProductsPage = () => {
     const { categoryName: catId } = useParams();
     const navigate = useNavigate();
     const location = useLocation();
     const { currentLocation } = useAppLocation();
-    const { settings } = useSettings();
-    const initialSubcategoryId = location.state?.activeSubcategoryId || 'all';
     const { isOpen: isProductDetailOpen } = useProductDetail();
-    const [selectedSubCategory, setSelectedSubCategory] = useState(initialSubcategoryId);
-    const [category, setCategory] = useState(null);
-    const [subCategories, setSubCategories] = useState([{ id: 'all', name: 'All', icon: '' }]);
-    const [products, setProducts] = useState([]);
-    const [isLoading, setIsLoading] = useState(true);
-    const [noServiceData, setNoServiceData] = useState(null);
 
-    // Dynamically load no-service Lottie on mount
+    const activeSubFromNav = location.state?.activeSubcategoryId || 'all';
+    const [selectedSubCategory, setSelectedSubCategory] = useState(activeSubFromNav);
+    // Reset the subcategory when the category (or the one requested by the
+    // link) changes - adjusted during render, no extra effect pass.
+    const navKey = `${catId}|${activeSubFromNav}`;
+    const [lastNavKey, setLastNavKey] = useState(navKey);
+    if (lastNavKey !== navKey) {
+        setLastNavKey(navKey);
+        setSelectedSubCategory(activeSubFromNav);
+    }
+
+    const [categoryTree, setCategoryTree] = useState(null);
+    const [categoryLoading, setCategoryLoading] = useState(true);
+
+    const lat = currentLocation?.latitude;
+    const lng = currentLocation?.longitude;
+    const hasValidLocation = Number.isFinite(lat) && Number.isFinite(lng);
+
+    // Products load 24 at a time from the server (with the subcategory filter
+    // applied there) instead of downloading the whole catalog up front.
+    const productParams = useMemo(() => {
+        if (!hasValidLocation) return null;
+        return {
+            categoryId: selectedSubCategory !== 'all' ? selectedSubCategory : catId,
+            lat,
+            lng,
+        };
+    }, [hasValidLocation, selectedSubCategory, catId, lat, lng]);
+
+    const {
+        items: products,
+        isLoading: productsLoading,
+        isError: productsError,
+        isLoadingMore,
+        hasMore,
+        loadMore,
+        retry,
+    } = usePagedProducts(productParams, { pageSize: PAGE_SIZE });
+
     useEffect(() => {
-        import('@/assets/lottie/animation.json')
-            .then((m) => setNoServiceData(m.default))
-            .catch(() => {});
+        let cancelled = false;
+        customerApi
+            .getCategories({ tree: true })
+            .then((res) => {
+                if (cancelled) return;
+                const tree = res?.data?.success ? res.data.results || res.data.result || [] : [];
+                setCategoryTree(Array.isArray(tree) ? tree : []);
+            })
+            .catch((error) => {
+                console.error('Error fetching categories:', error);
+                if (!cancelled) setCategoryTree([]);
+            })
+            .finally(() => {
+                if (!cancelled) setCategoryLoading(false);
+            });
+        return () => {
+            cancelled = true;
+        };
     }, []);
 
-    const fetchData = async () => {
-        setIsLoading(true);
-        try {
-            const hasValidLocation =
-                Number.isFinite(currentLocation?.latitude) &&
-                Number.isFinite(currentLocation?.longitude);
-
-            // Always fetch products for the category; only attach lat/lng when we have a
-            // real location so browsing/preview still works before location is set.
-            const [prodRes, catRes] = await Promise.all([
-                customerApi.getProducts(
-                    hasValidLocation
-                        ? {
-                            categoryId: catId,
-                            lat: currentLocation.latitude,
-                            lng: currentLocation.longitude,
-                        }
-                        : { categoryId: catId },
-                ),
-                customerApi.getCategories({ tree: true }),
-            ]);
-
-            let dbProds = [];
-            if (prodRes.data.success) {
-                const rawResult = prodRes.data.result;
-                dbProds = Array.isArray(prodRes.data.results)
-                    ? prodRes.data.results
-                    : Array.isArray(rawResult?.items)
-                    ? rawResult.items
-                    : Array.isArray(rawResult)
-                    ? rawResult
-                    : [];
-
-                const formattedProds = dbProds.map(p => ({
-                    ...p,
-                    id: p._id,
-                    image:
-                      p.mainImage ||
-                      p.image ||
-                      "https://images.unsplash.com/photo-1550989460-0adf9ea622e2?auto=format&fit=crop&q=80&w=400&h=400",
-                    price: p.salePrice || p.price,
-                    originalPrice: p.price,
-                    weight: p.weight || "1 unit",
-                    deliveryTime: "10-30 mins"
-                }));
-                setProducts(Array.isArray(formattedProds) ? formattedProds : []);
-            } else {
-                setProducts([]);
-            }
-
-            if (catRes.data.success) {
-                const tree = catRes.data.results || catRes.data.result || [];
-                let currentCat = null;
-                let sidebarChildren = [];
-
-                // catId may point to a header, a category, or a subcategory - resolve it
-                // at whichever level it lives so the page and sidebar populate correctly.
-                resolve:
-                for (const header of tree) {
-                    if (matchesCat(header, catId)) {
-                        currentCat = header;
-                        sidebarChildren = header.children || [];
-                        break;
-                    }
-                    for (const cat of header.children || []) {
-                        if (matchesCat(cat, catId)) {
-                            currentCat = cat;
-                            sidebarChildren = cat.children || [];
-                            break resolve;
-                        }
-                        for (const sub of cat.children || []) {
-                            if (matchesCat(sub, catId)) {
-                                currentCat = sub;
-                                // Show sibling subcategories under the same parent category.
-                                sidebarChildren = cat.children || [];
-                                break resolve;
-                            }
-                        }
-                    }
-                }
-
-                // Fallback: If currentCat was not found in tree by ID/slug, check products for category reference
-                if (!currentCat && dbProds.length > 0) {
-                    const firstProdCat = dbProds[0]?.categoryId || dbProds[0]?.subcategoryId?.categoryId;
-                    if (firstProdCat && typeof firstProdCat === 'object') {
-                        currentCat = firstProdCat;
-                    }
-                }
-
-                if (currentCat) {
-                    setCategory(currentCat);
-                    const categoryImg = currentCat.image || currentCat.icon || (sidebarChildren.find(s => s.image)?.image) || '';
-                    const subs = sidebarChildren.map(s => ({
-                        id: s._id,
-                        name: s.name,
-                        icon: s.image || s.icon || categoryImg
-                    }));
-                    setSubCategories([{ id: 'all', name: 'All', icon: categoryImg }, ...subs]);
-                }
-            }
-        } catch (error) {
-            console.error("Error fetching category data:", error);
-        } finally {
-            setIsLoading(false);
+    const { category, subCategories } = useMemo(() => {
+        const { currentCat, sidebarChildren } = resolveCategory(categoryTree || [], catId);
+        let resolved = currentCat;
+        // Fallback: category not in the tree -> use the products' category reference.
+        if (!resolved && products.length > 0) {
+            const firstProdCat = products[0]?.categoryId || products[0]?.subcategoryId?.categoryId;
+            if (firstProdCat && typeof firstProdCat === 'object') resolved = firstProdCat;
         }
-    };
+        if (!resolved) return { category: null, subCategories: [{ id: 'all', name: 'All', icon: '' }] };
+        const categoryImg = resolved.image || resolved.icon || (sidebarChildren.find((s) => s.image)?.image) || '';
+        return {
+            category: resolved,
+            subCategories: [
+                { id: 'all', name: 'All', icon: categoryImg },
+                ...sidebarChildren.map((s) => ({ id: s._id, name: s.name, icon: s.image || s.icon || categoryImg })),
+            ],
+        };
+    }, [categoryTree, catId, products]);
 
-    useEffect(() => {
-        fetchData();
-        setSelectedSubCategory(location.state?.activeSubcategoryId || 'all');
-    }, [catId, location.state?.activeSubcategoryId, currentLocation?.latitude, currentLocation?.longitude]);
-
-    const hasValidLocation =
-        Number.isFinite(currentLocation?.latitude) &&
-        Number.isFinite(currentLocation?.longitude);
-
-    const safeProducts = Array.isArray(products) ? products : [];
-
-    const filteredProducts = safeProducts.filter(p =>
-        selectedSubCategory === 'all' || p.subcategoryId?._id === selectedSubCategory || p.subcategoryId === selectedSubCategory
-    );
-
-    const productsById = React.useMemo(() => {
-        const map = {};
-        safeProducts.forEach(p => {
-            map[p._id || p.id] = p;
-        });
-        return map;
-    }, [safeProducts]);
+    const isAllSelected = selectedSubCategory === 'all';
+    // Full-page skeleton only for the first paint; switching subcategory keeps
+    // the sidebar and shows skeleton cards in the grid.
+    const showPageSkeleton = hasValidLocation && (categoryLoading || (productsLoading && isAllSelected));
+    const showEmptyCategory = hasValidLocation && !productsLoading && products.length === 0 && isAllSelected;
+    const title = category?.name || (catId === 'all' ? 'All Products' : catId);
 
     return (
         <div className="flex flex-col min-h-screen bg-white max-w-md mx-auto relative font-sans">
@@ -195,11 +153,11 @@ const CategoryProductsPage = () => {
                     >
                         <ChevronLeft size={24} className="text-gray-900" />
                     </button>
-                    {isLoading ? (
+                    {categoryLoading && !category ? (
                         <div className="h-5 w-32 rounded-full bg-gray-200 animate-pulse" />
                     ) : (
                         <h1 className="text-[18px] font-bold text-gray-800 tracking-tight">
-                            {category?.name || catId}
+                            {title}
                         </h1>
                     )}
                 </div>
@@ -207,47 +165,37 @@ const CategoryProductsPage = () => {
             </header>
 
             <div className="flex flex-1 relative items-start">
-                {isLoading ? (
+                {!hasValidLocation ? (
+                    <div className="w-full flex-1 py-20 px-8 flex flex-col items-center justify-center text-center">
+                        <h3 className="text-2xl font-[1000] text-slate-800 tracking-tighter mb-4 uppercase">
+                            Set Your <span className="text-primary">Location</span>
+                        </h3>
+                        <p className="text-slate-500 font-bold text-sm max-w-[280px] mb-8 leading-relaxed">
+                            Share your location to see products and delivery availability in your area.
+                        </p>
+                    </div>
+                ) : showPageSkeleton ? (
                     <CategoryPageSkeleton />
-                ) : (safeProducts.length === 0 && !isLoading) ? (
-                    !hasValidLocation ? (
-                        <div className="w-full flex-1 py-20 px-8 flex flex-col items-center justify-center text-center">
-                            <h3 className="text-2xl font-[1000] text-slate-800 tracking-tighter mb-4 uppercase">
-                                Set Your <span className="text-primary">Location</span>
-                            </h3>
-                            <p className="text-slate-500 font-bold text-sm max-w-[280px] mb-8 leading-relaxed">
-                                Share your location to see products and delivery availability in your area.
-                            </p>
-                            <button
-                                onClick={fetchData}
-                                className="px-10 py-4 bg-slate-900 text-white rounded-2xl font-black text-sm uppercase tracking-widest hover:bg-slate-800 active:scale-95 transition-all shadow-xl shadow-black/10"
-                            >
-                                Select Location
-                            </button>
+                ) : showEmptyCategory ? (
+                    <div className="w-full flex-1 py-20 px-8 flex flex-col items-center justify-center text-center">
+                        <div className="w-64 h-64 mb-6">
+                            <EmptyStateAnimation />
                         </div>
-                    ) : (
-                        <div className="w-full flex-1 py-20 px-8 flex flex-col items-center justify-center text-center">
-                            <div className="w-64 h-64 mb-6">
-                                {noServiceData ? (
-                                    <Lottie animationData={noServiceData} loop={true} />
-                                ) : (
-                                    <div className="w-64 h-64" />
-                                )}
-                            </div>
-                            <h3 className="text-2xl font-[1000] text-slate-800 tracking-tighter mb-4 uppercase">
-                                No Products Found
-                            </h3>
-                            <p className="text-slate-500 font-bold text-sm max-w-[280px] mb-8 leading-relaxed">
-                                There are no products available in this category right now. Please check back later.
-                            </p>
-                            <button
-                                onClick={fetchData}
-                                className="px-10 py-4 bg-slate-900 text-white rounded-2xl font-black text-sm uppercase tracking-widest hover:bg-slate-800 active:scale-95 transition-all shadow-xl shadow-black/10"
-                            >
-                                Try Refreshing
-                            </button>
-                        </div>
-                    )
+                        <h3 className="text-2xl font-[1000] text-slate-800 tracking-tighter mb-4 uppercase">
+                            {productsError ? "Couldn't Load Products" : 'No Products Found'}
+                        </h3>
+                        <p className="text-slate-500 font-bold text-sm max-w-[280px] mb-8 leading-relaxed">
+                            {productsError
+                                ? 'Please check your internet connection and try again.'
+                                : 'There are no products available in this category right now. Please check back later.'}
+                        </p>
+                        <button
+                            onClick={retry}
+                            className="px-10 py-4 bg-slate-900 text-white rounded-2xl font-black text-sm uppercase tracking-widest hover:bg-slate-800 active:scale-95 transition-all shadow-xl shadow-black/10"
+                        >
+                            Try Refreshing
+                        </button>
+                    </div>
                 ) : (
                     <>
                         {/* Sidebar */}
@@ -268,10 +216,10 @@ const CategoryProductsPage = () => {
                                         selectedSubCategory === cat.id ? "scale-110" : "opacity-100"
                                     )}>
                                         {cat.icon ? (
-                                            <img 
-                                                src={applyCloudinaryTransform(cat.icon)} 
-                                                alt={cat.name} 
-                                                loading="lazy" 
+                                            <img
+                                                src={applyCloudinaryTransform(cat.icon)}
+                                                alt={cat.name}
+                                                loading="lazy"
                                                 className="w-full h-full object-contain"
                                                 onError={(e) => {
                                                     e.currentTarget.style.display = 'none';
@@ -295,11 +243,35 @@ const CategoryProductsPage = () => {
 
                         {/* Content */}
                         <main className="flex-1 p-2 pb-24 bg-white space-y-4 overflow-x-hidden">
-                            <div className="grid grid-cols-3 sm:grid-cols-3 md:grid-cols-4 gap-x-1.5 gap-y-2.5">
-                                {filteredProducts.map((product) => (
-                                    <ProductCard key={product.id} product={product} compact={true} />
-                                ))}
-                            </div>
+                            {!productsLoading && products.length === 0 ? (
+                                <div className="py-16 px-4 text-center">
+                                    <p className="text-slate-500 font-bold text-sm">
+                                        {productsError ? "Couldn't load products." : 'No products in this section yet.'}
+                                    </p>
+                                    {productsError && (
+                                        <button onClick={retry} className="mt-4 text-sm font-black text-primary">
+                                            Try again
+                                        </button>
+                                    )}
+                                </div>
+                            ) : (
+                                <div className="grid grid-cols-3 sm:grid-cols-3 md:grid-cols-4 gap-x-1.5 gap-y-2.5">
+                                    {products.map((product, index) => (
+                                        <ProductCard
+                                            key={product.id}
+                                            product={product}
+                                            compact={true}
+                                            priority={index < 6}
+                                        />
+                                    ))}
+                                    {(productsLoading || isLoadingMore) && <GridSkeleton count={productsLoading ? 9 : 6} />}
+                                </div>
+                            )}
+                            <InfiniteScrollSentinel
+                                onVisible={loadMore}
+                                disabled={!hasMore || isLoadingMore}
+                                watchKey={products.length}
+                            />
                         </main>
                     </>
                 )}
@@ -322,5 +294,22 @@ const CategoryProductsPage = () => {
     );
 };
 
-export default CategoryProductsPage;
+// The "no products" animation is decorative: load it (and the Lottie player)
+// only when the empty state is actually shown.
+const EmptyStateAnimation = () => {
+    const [animationData, setAnimationData] = useState(null);
+    useEffect(() => {
+        let cancelled = false;
+        import('@/assets/lottie/animation.json')
+            .then((m) => {
+                if (!cancelled) setAnimationData(m.default);
+            })
+            .catch(() => {});
+        return () => {
+            cancelled = true;
+        };
+    }, []);
+    return animationData ? <LazyLottie animationData={animationData} loop={true} /> : <div className="w-64 h-64" />;
+};
 
+export default CategoryProductsPage;

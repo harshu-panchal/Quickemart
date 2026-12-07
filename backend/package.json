@@ -6,8 +6,8 @@
   "type": "module",
   "scripts": {
     "predev": "node ../scripts/security-check.cjs",
-    "dev": "nodemon index.js",
-    "start": "node index.js",
+    "dev": "node init && nodemon index.js",
+    "start": "node init && node index.js",
     "worker": "node worker.js",
     "scheduler": "node scheduler.js",
     "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js",
