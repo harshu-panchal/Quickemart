@@ -107,8 +107,10 @@ const ExperienceBannerCarousel = ({ section, items, fullWidth = false, slideGap 
               key={idx}
               onClick={() => handleBannerClick(banner)}
               className={cn(
-                "relative shrink-0 overflow-hidden bg-slate-100 flex items-center justify-center box-border",
-                fullWidth ? "aspect-[2/1] sm:aspect-[21/9] rounded-none px-0" : "aspect-[2/1] sm:aspect-[21/9] px-4 md:px-8 py-2",
+                "relative shrink-0 overflow-hidden flex items-center justify-center box-border",
+                // Full-width banners take the image's own height so there is no
+                // letterbox gap above/below; boxed banners keep the fixed ratio.
+                fullWidth ? "rounded-none px-0" : "bg-slate-100 aspect-[2/1] sm:aspect-[21/9] px-4 md:px-8 py-2",
                 isClickable && "cursor-pointer"
               )}
               style={{ width: `${100 / totalItems}%` }}
@@ -127,7 +129,7 @@ const ExperienceBannerCarousel = ({ section, items, fullWidth = false, slideGap 
                   }
                   sizes="100vw"
                   alt={banner.title || section?.title || "Banner"}
-                  className="w-full h-full object-contain object-center pointer-events-none"
+                  className="block w-full h-auto pointer-events-none"
                   loading={idx === 0 ? "eager" : "lazy"}
                   fetchPriority={idx === 0 ? "high" : "low"}
                   decoding="async"
